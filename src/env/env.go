@@ -3,125 +3,33 @@ package env
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 )
 
-func IsDirInPath(targetDir string) bool {
-	cleanTarget, err := filepath.Abs(targetDir)
-	if err != nil {
-		cleanTarget = targetDir
-	}
+const maxResolveDepth = 5
 
-	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
-		if dir == "" {
-			continue
-		}
-		absDir, err := filepath.Abs(dir)
-		if err != nil {
-			absDir = dir
-		}
-		if runtime.GOOS == "windows" {
-			if strings.EqualFold(absDir, cleanTarget) {
-				return true
-			}
-		} else {
-			if absDir == cleanTarget {
-				return true
-			}
-		}
-	}
-
-	if runtime.GOOS == "windows" {
-		out, err := exec.Command("reg", "query", "HKCU\\Environment", "/v", "Path").Output()
-		if err == nil {
-			str := string(out)
-			var pathVal string
-			if idx := strings.Index(str, "REG_SZ"); idx != -1 {
-				pathVal = strings.TrimSpace(str[idx+len("REG_SZ"):])
-			} else if idx := strings.Index(str, "REG_EXPAND_SZ"); idx != -1 {
-				pathVal = strings.TrimSpace(str[idx+len("REG_EXPAND_SZ"):])
-			}
-			if pathVal != "" {
-				for _, part := range strings.Split(pathVal, ";") {
-					part = strings.TrimSpace(part)
-					if strings.EqualFold(filepath.Clean(part), cleanTarget) {
-						return true
-					}
-				}
-			}
-		}
-	}
-
-	return false
+// BinaryResolution describes both the resolved native binary and how agy should be launched.
+type BinaryResolution struct {
+	RealBin      string
+	LaunchTarget string
+	ViaScript    bool
 }
 
-func AddToUserPath(targetDir string) error {
-	absDir, err := filepath.Abs(targetDir)
-	if err != nil {
-		absDir = targetDir
-	}
-
-	if runtime.GOOS == "windows" {
-		psCmd := fmt.Sprintf(`$p = [Environment]::GetEnvironmentVariable("Path", "User"); $parts = $p -split ';' | Where-Object { $_ -ne '' -and $_ -ne '%s' }; [Environment]::SetEnvironmentVariable("Path", "%s;" + ($parts -join ';'), "User")`, absDir, absDir)
-		cmd := exec.Command("powershell", "-NoProfile", "-Command", psCmd)
-		return cmd.Run()
-	}
-
-	home, _ := os.UserHomeDir()
-	shellConfig := filepath.Join(home, ".bashrc")
-	if _, err := os.Stat(filepath.Join(home, ".zshrc")); err == nil {
-		shellConfig = filepath.Join(home, ".zshrc")
-	}
-
-	f, err := os.OpenFile(shellConfig, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	line := fmt.Sprintf("\nexport PATH=\"%s:$PATH\"\n", absDir)
-	_, err = f.WriteString(line)
-	return err
-}
-
-// WrapperMarker identifies wrapper binaries
-const WrapperMarker = "AGY_WRAPPER_SIGNATURE_MARKER_V1"
-
-// IsCandidateWrapper returns true if candidate is another wrapper or non-upstream binary
-func IsCandidateWrapper(candidatePath string) bool {
-	fi, err := os.Stat(candidatePath)
-	if err != nil || fi.IsDir() {
-		return true
-	}
-	// Upstream Antigravity CLI binary is ~196 MB.
-	// Any wrapper executable is small (typically 3-5 MB).
-	// We safely reject any binary under 20 MB as a potential wrapper.
-	if fi.Size() < 20*1024*1024 {
-		return true
-	}
-	return false
-}
-
+// FindRealBinary locates the upstream native 'agy' binary in PATH.
 func FindRealBinary(selfExe, selfDir string) (string, error) {
-	dirs := filepath.SplitList(os.Getenv("PATH"))
-
-	var extensions []string
-	if runtime.GOOS == "windows" {
-		pathext := os.Getenv("PATHEXT")
-		if pathext == "" {
-			pathext = ".COM;.EXE;.BAT;.CMD"
-		}
-		for _, ext := range strings.Split(pathext, ";") {
-			if ext != "" {
-				extensions = append(extensions, strings.ToLower(ext))
-			}
-		}
-	} else {
-		extensions = []string{""}
+	res, err := ResolveBinary(selfExe, selfDir)
+	if err != nil {
+		return "", err
 	}
+	return res.RealBin, nil
+}
+
+// ResolveBinary locates the upstream native binary and the launch entrypoint in PATH.
+func ResolveBinary(selfExe, selfDir string) (BinaryResolution, error) {
+	dirs := filepath.SplitList(os.Getenv("PATH"))
+	extensions := candidateExtensions()
 
 	for _, dir := range dirs {
 		if dir == "" {
@@ -131,50 +39,102 @@ func FindRealBinary(selfExe, selfDir string) (string, error) {
 		if err != nil {
 			absDir = dir
 		}
-
-		if runtime.GOOS == "windows" {
-			if strings.EqualFold(absDir, selfDir) {
-				continue
-			}
-		} else {
-			if absDir == selfDir {
-				continue
-			}
+		if samePath(absDir, selfDir) {
+			continue
 		}
 
 		for _, ext := range extensions {
 			candidate := filepath.Join(absDir, "agy"+ext)
-			evalCandidate, err := filepath.EvalSymlinks(candidate)
-			if err != nil {
+			visited := make(map[string]bool)
+			realBin, viaScript, ok := resolveCandidatePath(candidate, selfExe, 0, visited, false)
+			if !ok {
 				continue
 			}
-
-			if runtime.GOOS == "windows" {
-				if strings.EqualFold(evalCandidate, selfExe) {
-					continue
-				}
-			} else {
-				if evalCandidate == selfExe {
-					continue
-				}
+			launchTarget := realBin
+			if viaScript {
+				launchTarget = candidate
 			}
-
-			fi, err := os.Stat(evalCandidate)
-			if err != nil || fi.IsDir() {
-				continue
-			}
-
-			if runtime.GOOS != "windows" && fi.Mode()&0111 == 0 {
-				continue
-			}
-
-			if IsCandidateWrapper(evalCandidate) {
-				continue
-			}
-
-			return evalCandidate, nil
+			return BinaryResolution{
+				RealBin:      realBin,
+				LaunchTarget: launchTarget,
+				ViaScript:    viaScript,
+			}, nil
 		}
 	}
 
-	return "", fmt.Errorf("original 'agy' binary not found in PATH")
+	return BinaryResolution{}, fmt.Errorf("original 'agy' binary not found in PATH")
+}
+
+func resolveCandidatePath(targetPath, selfExe string, depth int, visited map[string]bool, viaScript bool) (string, bool, bool) {
+	if depth > maxResolveDepth {
+		return "", false, false
+	}
+
+	evalCandidate, err := filepath.EvalSymlinks(targetPath)
+	if err != nil {
+		return "", false, false
+	}
+	if samePath(evalCandidate, selfExe) || visited[evalCandidate] {
+		return "", false, false
+	}
+	visited[evalCandidate] = true
+
+	fi, err := os.Stat(evalCandidate)
+	if err != nil || fi.IsDir() {
+		return "", false, false
+	}
+	if runtime.GOOS != "windows" && fi.Mode()&0111 == 0 {
+		return "", false, false
+	}
+
+	if isNativeBinaryFile(evalCandidate, fi.Size()) {
+		return evalCandidate, viaScript, true
+	}
+
+	if isWrapperScript(evalCandidate, fi.Size()) {
+		subCandidates, err := extractScriptCandidates(evalCandidate, targetPath)
+		if err != nil {
+			return "", false, false
+		}
+		for _, sub := range subCandidates {
+			if realBin, subViaScript, ok := resolveCandidatePath(sub, selfExe, depth+1, visited, true); ok {
+				return realBin, subViaScript, true
+			}
+		}
+	}
+
+	return "", false, false
+}
+
+func candidateExtensions() []string {
+	if runtime.GOOS != "windows" {
+		return []string{""}
+	}
+	pathext := os.Getenv("PATHEXT")
+	if pathext == "" {
+		pathext = ".COM;.EXE;.BAT;.CMD;.PS1"
+	}
+	var extensions []string
+	hasPS1 := false
+	for _, ext := range strings.Split(pathext, ";") {
+		if ext == "" {
+			continue
+		}
+		lower := strings.ToLower(ext)
+		if lower == ".ps1" {
+			hasPS1 = true
+		}
+		extensions = append(extensions, lower)
+	}
+	if !hasPS1 {
+		extensions = append(extensions, ".ps1")
+	}
+	return extensions
+}
+
+func samePath(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
 }

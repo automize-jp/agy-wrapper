@@ -24,12 +24,13 @@ func main() {
 	selfExe, _ = filepath.EvalSymlinks(selfExe)
 	selfDir := filepath.Dir(selfExe)
 
-	// 1. Locate original binary in PATH
-	realBin, err := env.FindRealBinary(selfExe, selfDir)
+	// 1. Locate original binary and launch entrypoint in PATH
+	res, err := env.ResolveBinary(selfExe, selfDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
+	realBin := res.RealBin
 
 	// 2. Handle --extract-prompt flag
 	for i, arg := range os.Args[1:] {
@@ -86,6 +87,9 @@ func main() {
 		}
 
 		fmt.Printf(" Target binary: %s\n", realBin)
+		if res.ViaScript {
+			fmt.Printf(" Launch wrapper: %s\n", res.LaunchTarget)
+		}
 		fmt.Println(" Running initial dry-run verification...")
 		fmt.Println("-------------------------------------------------------------------")
 		logMsg, err := patcher.PatchBinary(realBin, true)
@@ -120,6 +124,9 @@ func main() {
 				if promptsOk {
 					fmt.Println("════════════════════════════════════════════════════════════")
 					fmt.Printf("Binary: %s\n", realBin)
+					if res.ViaScript {
+						fmt.Printf("Wrapper: %s\n", res.LaunchTarget)
+					}
 					fmt.Printf("SHA256: %s\n", curSHA)
 					fmt.Println("Prompts: target fixed prompts match record ✓")
 					fmt.Println("Status: SHA256 and prompt hash match patched record ✓ (no patch needed)")
@@ -127,6 +134,9 @@ func main() {
 				}
 				fmt.Println("════════════════════════════════════════════════════════════")
 				fmt.Printf("Binary: %s\n", realBin)
+				if res.ViaScript {
+					fmt.Printf("Wrapper: %s\n", res.LaunchTarget)
+				}
 				fmt.Printf("SHA256: %s (patched with previous prompt version)\n", curSHA)
 				fmt.Println("Status: Prompt .fixed changed (old patch detected). Simulating dry-run re-patch...")
 				logMsg, err := patcher.PatchBinary(realBin, true)
@@ -140,6 +150,9 @@ func main() {
 
 			fmt.Println("════════════════════════════════════════════════════════════")
 			fmt.Printf("Binary: %s\n", realBin)
+			if res.ViaScript {
+				fmt.Printf("Wrapper: %s\n", res.LaunchTarget)
+			}
 			fmt.Printf("SHA256: %s (unpatched or upstream update detected)\n", curSHA)
 			fmt.Println("Simulating dry-run patch...")
 			logMsg, err := patcher.PatchBinary(realBin, true)
@@ -155,8 +168,8 @@ func main() {
 	// 5. Normal mode: ensure binary is patched silently
 	meta.EnsurePatchedSilently(realBin)
 
-	// 6. Forward arguments, stdio streams, and exit code to target binary
-	cmd := exec.Command(realBin, os.Args[1:]...)
+	// 6. Forward arguments, stdio streams, and exit code to target binary or wrapper script
+	cmd := env.BuildLaunchCommand(res, selfDir, os.Args[1:])
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

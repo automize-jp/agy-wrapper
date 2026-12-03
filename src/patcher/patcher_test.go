@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"agy-wrapper/src/env"
 )
 
 func TestValidateBackup_SizeMismatch(t *testing.T) {
@@ -128,5 +130,34 @@ func TestReplaceStringInPlace_LengthMismatch(t *testing.T) {
 	_, _, err := ReplaceStringInPlace(buf, "abc", "abcd", false)
 	if err == nil {
 		t.Fatalf("expected error on length mismatch, got nil")
+	}
+}
+
+func TestPatchBinary_RejectsWrapperMarkers(t *testing.T) {
+	tmpDir := t.TempDir()
+	wrapperPath := filepath.Join(tmpDir, "agy")
+	buf := append([]byte("\xcf\xfa\xed\xfe\x00\x00\x00\x00"), []byte(env.WrapperMarker)...)
+	if err := os.WriteFile(wrapperPath, buf, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := PatchBinary(wrapperPath, true)
+	if err == nil || !strings.Contains(err.Error(), "refusing to patch agy-wrapper binary") {
+		t.Fatalf("expected wrapper refusal error, got: %v", err)
+	}
+}
+
+func TestPatchBinary_AllowsSmallNonWrapperBinaryPastWrapperGuard(t *testing.T) {
+	tmpDir := t.TempDir()
+	smallBin := filepath.Join(tmpDir, "antigravity")
+	buf := make([]byte, 128)
+	copy(buf[:4], []byte("\x7fELF"))
+	if err := os.WriteFile(smallBin, buf, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := PatchBinary(smallBin, true)
+	if err == nil || strings.Contains(err.Error(), "20MB") || strings.Contains(err.Error(), "refusing to patch") {
+		t.Fatalf("expected small non-wrapper binary to bypass 20MB/wrapper guard and fail only at prompt lookup, got: %v", err)
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"agy-wrapper/src/env"
 	"agy-wrapper/src/parser"
 	"agy-wrapper/src/prompt"
 )
@@ -363,8 +364,8 @@ func PatchBinary(binaryPath string, dryRun bool) (string, error) {
 
 	p("Size: %.1f MB", float64(len(buf))/1e6)
 
-	if len(buf) < 20*1024*1024 {
-		return out.String(), fmt.Errorf("refusing to patch binary smaller than 20MB (target appears to be a wrapper or non-antigravity binary)")
+	if env.IsWrapperBytes(buf) {
+		return out.String(), fmt.Errorf("refusing to patch agy-wrapper binary")
 	}
 
 	info, err := parser.ParseBinary(buf)
