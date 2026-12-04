@@ -22,7 +22,7 @@ func IsWrapperBytes(buf []byte) bool {
 		bytes.Contains(buf, []byte(legacyWrapperMarker))
 }
 
-// HasNativeMagicBytes reports whether header starts with a supported ELF, Mach-O, or PE signature.
+// HasNativeMagicBytes reports whether header starts with a supported ELF, Mach-O (thin or fat), or PE signature.
 func HasNativeMagicBytes(header []byte) bool {
 	if len(header) < 4 {
 		return false
@@ -31,6 +31,13 @@ func HasNativeMagicBytes(header []byte) bool {
 		bytes.Equal(header[:4], []byte("\xcf\xfa\xed\xfe")) ||
 		bytes.Equal(header[:4], []byte("\xce\xfa\xed\xfe")) {
 		return true
+	}
+	if len(header) >= 8 {
+		fatMagic := binary.BigEndian.Uint32(header[:4])
+		nfatArch := binary.BigEndian.Uint32(header[4:8])
+		if (fatMagic == 0xcafebabe || fatMagic == 0xcafebabf) && nfatArch >= 1 && nfatArch <= 16 {
+			return true
+		}
 	}
 	if len(header) > 0x40 && bytes.Equal(header[:2], []byte("MZ")) {
 		peOff := binary.LittleEndian.Uint32(header[0x3C : 0x3C+4])

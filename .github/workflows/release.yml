@@ -84,13 +84,15 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
+          LDFLAGS="-s -w -X agy-wrapper/src/updater.Version=${VERSION}"
           if [ "${{ matrix.is_universal }}" = "true" ]; then
-            GOOS=darwin GOARCH=amd64 go build -ldflags="-s -w" -o dist/agy-amd64 ./src
-            GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w" -o dist/agy-arm64 ./src
+            GOOS=darwin GOARCH=amd64 go build -ldflags="$LDFLAGS" -o dist/agy-amd64 ./src
+            GOOS=darwin GOARCH=arm64 go build -ldflags="$LDFLAGS" -o dist/agy-arm64 ./src
             lipo -create -output dist/agy dist/agy-amd64 dist/agy-arm64
             rm dist/agy-amd64 dist/agy-arm64
+            codesign --force --sign - dist/agy
           else
-            GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build -ldflags="-s -w" -o dist/${{ matrix.binary_name }} ./src
+            GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build -ldflags="$LDFLAGS" -o dist/${{ matrix.binary_name }} ./src
           fi
           if [ "${{ matrix.binary_name }}" = "agy" ]; then
             chmod +x dist/agy

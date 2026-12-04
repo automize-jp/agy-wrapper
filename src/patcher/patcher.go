@@ -236,7 +236,8 @@ func preparePatchSource(
 	return buf, origInfo, nil
 }
 
-func swapPatchedBinary(tmpPath, realPath string) error {
+// SwapExecutable atomically replaces realPath with tmpPath using a 2-phase rename.
+func SwapExecutable(tmpPath, realPath string) error {
 	// 2-phase swap: Windows allows renaming a running executable to .old
 	oldPath := fmt.Sprintf("%s.%d.old", realPath, os.Getpid())
 	_ = os.Remove(oldPath)
@@ -359,14 +360,14 @@ func PatchBinary(binaryPath string, dryRun bool) (string, error) {
 		return out.String(), fmt.Errorf("failed to write patched binary to %s: %w", tmpPath, err)
 	}
 
-	signLog, err := signMachOFile(info.Format, tmpPath)
+	signLog, err := SignMachOFile(info.Format, tmpPath)
 	out.WriteString(signLog)
 	if err != nil {
 		_ = os.Remove(tmpPath)
 		return out.String(), err
 	}
 
-	if err := swapPatchedBinary(tmpPath, realPath); err != nil {
+	if err := SwapExecutable(tmpPath, realPath); err != nil {
 		return out.String(), err
 	}
 	p("Done ✓")

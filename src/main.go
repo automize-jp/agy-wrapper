@@ -13,7 +13,30 @@ import (
 	"agy-wrapper/src/meta"
 	"agy-wrapper/src/patcher"
 	"agy-wrapper/src/prompt"
+	"agy-wrapper/src/updater"
 )
+
+func exitCodeFromErr(err error) int {
+	if exitErr, ok := err.(*exec.ExitError); ok {
+		if status, ok := exitErr.Sys().(syscall.WaitStatus); ok {
+			return status.ExitStatus()
+		}
+		return exitErr.ExitCode()
+	}
+	return 1
+}
+
+func reExecUpdatedWrapper(selfExe string, args []string) int {
+	cmd := exec.Command(selfExe, args...)
+	cmd.Env = append(os.Environ(), "AGY_WRAPPER_UPDATED=1")
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return exitCodeFromErr(err)
+	}
+	return 0
+}
 
 func main() {
 	selfExe, err := os.Executable()
@@ -165,22 +188,35 @@ func main() {
 		}
 	}
 
-	// 5. Normal mode: ensure binary is patched silently
+	// 5. On `agy update`, update agy-wrapper itself first, then re-exec with the new binary
+	isUpdate := updater.IsUpdateCommand(os.Args[1:])
+	if isUpdate && os.Getenv("AGY_WRAPPER_UPDATED") != "1" {
+		updated, msg, err := updater.SelfUpdate(selfExe)
+		if msg != "" {
+			fmt.Print(msg)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[AGY Wrapper] Warning: self-update failed: %v\n", err)
+		} else if updated {
+			os.Exit(reExecUpdatedWrapper(selfExe, os.Args[1:]))
+		}
+	}
+
+	// 6. Normal mode: ensure binary is patched silently
 	meta.EnsurePatchedSilently(realBin)
 
-	// 6. Forward arguments, stdio streams, and exit code to target binary or wrapper script
+	// 7. Forward arguments, stdio streams, and exit code to target binary or wrapper script
 	cmd := env.BuildLaunchCommand(res, selfDir, os.Args[1:])
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
 	if err := cmd.Run(); err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			if status, ok := exitErr.Sys().(syscall.WaitStatus); ok {
-				os.Exit(status.ExitStatus())
-			}
-			os.Exit(exitErr.ExitCode())
-		}
-		os.Exit(1)
+		os.Exit(exitCodeFromErr(err))
+	}
+
+	// Re-patch immediately if upstream `agy update` replaced the target binary
+	if isUpdate {
+		meta.EnsurePatchedSilently(realBin)
 	}
 }

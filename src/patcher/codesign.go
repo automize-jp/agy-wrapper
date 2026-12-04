@@ -9,8 +9,8 @@ import (
 	"time"
 )
 
-// signMachOFile applies an ad-hoc signature and verifies it on macOS before binary swap.
-func signMachOFile(format, filePath string) (string, error) {
+// SignMachOFile applies an ad-hoc signature and verifies it on macOS before binary swap.
+func SignMachOFile(format, filePath string) (string, error) {
 	if format != "macho" && format != "macho32" {
 		return "", nil
 	}

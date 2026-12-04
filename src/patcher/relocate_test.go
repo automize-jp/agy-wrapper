@@ -230,9 +230,9 @@ func TestSignMachOFile_Darwin(t *testing.T) {
 		t.Fatalf("write copy failed: %v", err)
 	}
 
-	msg, err := signMachOFile("macho", copyPath)
+	msg, err := SignMachOFile("macho", copyPath)
 	if err != nil {
-		t.Fatalf("signMachOFile failed: %v", err)
+		t.Fatalf("SignMachOFile failed: %v", err)
 	}
 	if !strings.Contains(msg, "codesign") {
 		t.Fatalf("expected codesign confirmation message, got: %q", msg)
