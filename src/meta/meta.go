@@ -14,13 +14,16 @@ import (
 	"agy-wrapper/src/prompt"
 )
 
+const CurrentPatcherVersion = 2
+
 type PatchMeta struct {
-	RealBin string            `json:"real_bin"`
-	Size    int64             `json:"size"`
-	Mtime   int64             `json:"mtime"`
-	SHA256  string            `json:"sha256"`
-	Prompts map[string]string `json:"prompts,omitempty"`
-	Patches map[string]string `json:"patches,omitempty"`
+	PatcherVersion int               `json:"patcher_version,omitempty"`
+	RealBin        string            `json:"real_bin"`
+	Size           int64             `json:"size"`
+	Mtime          int64             `json:"mtime"`
+	SHA256         string            `json:"sha256"`
+	Prompts        map[string]string `json:"prompts,omitempty"`
+	Patches        map[string]string `json:"patches,omitempty"`
 }
 
 func GetMetaFile() string {
@@ -109,8 +112,8 @@ func EnsurePatchedSilently(realBin string) {
 	targetPrompts := GetTargetPromptsSHA256(tools)
 	targetPatches := GetTargetStringPatchesSHA256()
 
-	// 1. Fast Path (0ms): If size, mtime match AND target prompts/patches match -> Binary has not changed
-	if metaReadOk && m.RealBin == realBin && m.Size == fi.Size() && m.Mtime == fi.ModTime().Unix() {
+	// 1. Fast Path (0ms): If size, mtime, patcher version AND target prompts/patches match -> Binary has not changed
+	if metaReadOk && m.PatcherVersion == CurrentPatcherVersion && m.RealBin == realBin && m.Size == fi.Size() && m.Mtime == fi.ModTime().Unix() {
 		if PromptsMatch(m.Prompts, targetPrompts) && PromptsMatch(m.Patches, targetPatches) {
 			return
 		}
@@ -118,7 +121,7 @@ func EnsurePatchedSilently(realBin string) {
 
 	// 2. If size or mtime changed: Compute SHA256 of current file to verify
 	currentSHA, err := FileSHA256(realBin)
-	if err == nil && metaReadOk && m.RealBin == realBin && m.SHA256 != "" && currentSHA == m.SHA256 {
+	if err == nil && metaReadOk && m.PatcherVersion == CurrentPatcherVersion && m.RealBin == realBin && m.SHA256 != "" && currentSHA == m.SHA256 {
 		if PromptsMatch(m.Prompts, targetPrompts) && PromptsMatch(m.Patches, targetPatches) {
 			// SHA256 matches cached patched record & prompts/patches match -> Already patched!
 			m.Mtime = fi.ModTime().Unix()
@@ -130,7 +133,7 @@ func EnsurePatchedSilently(realBin string) {
 		}
 	}
 
-	// 3. SHA256 differ or prompts changed -> Proceed to patch
+	// 3. SHA256 differ, patcher upgraded, or prompts changed -> Proceed to patch
 	out, err := patcher.PatchBinary(realBin, false)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, out)
@@ -138,16 +141,17 @@ func EnsurePatchedSilently(realBin string) {
 		os.Exit(1)
 	}
 
-	// 4. Successful patch: Cache new SHA256, size, mod-time, and target prompts
+	// 4. Successful patch: Cache new SHA256, size, mod-time, patcher version, and target prompts
 	if fiNew, err := os.Stat(realBin); err == nil {
 		newSHA, _ := FileSHA256(realBin)
 		newMeta := PatchMeta{
-			RealBin: realBin,
-			Size:    fiNew.Size(),
-			Mtime:   fiNew.ModTime().Unix(),
-			SHA256:  newSHA,
-			Prompts: targetPrompts,
-			Patches: targetPatches,
+			PatcherVersion: CurrentPatcherVersion,
+			RealBin:        realBin,
+			Size:           fiNew.Size(),
+			Mtime:          fiNew.ModTime().Unix(),
+			SHA256:         newSHA,
+			Prompts:        targetPrompts,
+			Patches:        targetPatches,
 		}
 		if data, err := json.Marshal(newMeta); err == nil {
 			_ = os.WriteFile(metaFile, data, 0644)

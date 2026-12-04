@@ -4,7 +4,26 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"strings"
 )
+
+const (
+	elfProgLoad = 1
+	elfPFlagX   = 1
+	elfPFlagW   = 2
+
+	elfShTypeProgbits = 1
+	elfShFlagWrite    = 1
+	elfShFlagAlloc    = 2
+	elfShFlagExec     = 4
+)
+
+func isSafeELFRodataSection(name string) bool {
+	return name == ".rodata" ||
+		name == ".lrodata" ||
+		strings.HasPrefix(name, ".rodata.") ||
+		strings.HasPrefix(name, ".lrodata.")
+}
 
 func (info *BinaryInfo) parseELF() {
 	d := info.Data
@@ -17,19 +36,22 @@ func (info *BinaryInfo) parseELF() {
 
 	for i := 0; i < int(e_phnum); i++ {
 		off := e_phoff + uint64(i)*uint64(e_phentsize)
-		if int(off+36) > len(d) {
+		if int(off+40) > len(d) {
 			break
 		}
 		p_type := binary.LittleEndian.Uint32(d[off : off+4])
-		if p_type == 1 { // PT_LOAD
+		if p_type == elfProgLoad {
 			p_flags := binary.LittleEndian.Uint32(d[off+4 : off+8])
 			p_offset := binary.LittleEndian.Uint64(d[off+8 : off+16])
 			p_vaddr := binary.LittleEndian.Uint64(d[off+16 : off+24])
 			p_filesz := binary.LittleEndian.Uint64(d[off+32 : off+40])
 			info.Segments = append(info.Segments, Segment{
-				FileOff: p_offset,
-				VAddr:   p_vaddr,
-				Size:    p_filesz,
+				Name:       "PT_LOAD",
+				FileOff:    p_offset,
+				VAddr:      p_vaddr,
+				Size:       p_filesz,
+				Writable:   (p_flags & elfPFlagW) != 0,
+				Executable: (p_flags & elfPFlagX) != 0,
 			})
 			if info.SegmentFlags == nil {
 				info.SegmentFlags = make(map[uint64]uint32)
@@ -70,39 +92,40 @@ func (info *BinaryInfo) parseELF() {
 		sh_offset := binary.LittleEndian.Uint64(d[off+24 : off+32])
 		sh_size := binary.LittleEndian.Uint64(d[off+32 : off+40])
 
+		var name string
 		if int(sh_name_idx) < len(shstrtab) {
-			end := bytes.IndexByte(shstrtab[sh_name_idx:], 0x00)
-			if end != -1 {
-				name := string(shstrtab[sh_name_idx : int(sh_name_idx)+end])
-				if name == ".rela.dyn" {
-					info.RelaDynOff = sh_offset
-					info.RelaDynSz = sh_size
-				}
+			if end := bytes.IndexByte(shstrtab[sh_name_idx:], 0x00); end != -1 {
+				name = string(shstrtab[sh_name_idx : int(sh_name_idx)+end])
 			}
 		}
 
-		// SHT_PROGBITS = 1, SHF_ALLOC = 2, SHF_WRITE = 1, SHF_EXECINSTR = 4
-		// Read-only non-executable data sections like .rodata and .lrodata
-		if sh_type == 1 && (sh_flags&2) != 0 && (sh_flags&1) == 0 && (sh_flags&4) == 0 {
-			if sh_size >= 128 {
+		if name == ".rela.dyn" {
+			info.RelaDynOff = sh_offset
+			info.RelaDynSz = sh_size
+		}
+
+		if sh_type == elfShTypeProgbits && (sh_flags&elfShFlagExec) != 0 && sh_size > 0 {
+			info.ForbiddenRegions = append(info.ForbiddenRegions, FileRange{
+				Name:    name,
+				FileOff: sh_offset,
+				Size:    sh_size,
+			})
+			continue
+		}
+
+		if sh_type == elfShTypeProgbits &&
+			(sh_flags&elfShFlagAlloc) != 0 &&
+			(sh_flags&elfShFlagWrite) == 0 &&
+			(sh_flags&elfShFlagExec) == 0 &&
+			isSafeELFRodataSection(name) &&
+			sh_size >= 128 {
+			seg, ok := info.FindSegment(sh_offset, sh_size)
+			if ok && !seg.Writable {
 				info.RodataRegions = append(info.RodataRegions, RodataRegion{
+					Name:    name,
 					FileOff: sh_offset,
 					Size:    sh_size,
 					VAddr:   sh_addr,
-				})
-			}
-		}
-	}
-
-	if len(info.RodataRegions) == 0 {
-		for _, seg := range info.Segments {
-			flags := info.SegmentFlags[seg.FileOff]
-			// PF_W = 2, PF_X = 1
-			if (flags&2) == 0 && (flags&1) == 0 && seg.Size >= 128 {
-				info.RodataRegions = append(info.RodataRegions, RodataRegion{
-					FileOff: seg.FileOff,
-					Size:    seg.Size,
-					VAddr:   seg.VAddr,
 				})
 			}
 		}

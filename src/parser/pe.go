@@ -6,13 +6,40 @@ import (
 	"errors"
 )
 
+const (
+	peSecCntUninitData = 0x00000080
+	peSecMemDiscard    = 0x02000000
+	peSecMemExecute    = 0x20000000
+	peSecMemRead       = 0x40000000
+	peSecMemWrite      = 0x80000000
+)
+
+func isSafePERodataSection(name string, characteristics uint32) bool {
+	if (characteristics&peSecMemRead) == 0 ||
+		(characteristics&peSecMemWrite) != 0 ||
+		(characteristics&peSecMemExecute) != 0 ||
+		(characteristics&peSecMemDiscard) != 0 ||
+		(characteristics&peSecCntUninitData) != 0 {
+		return false
+	}
+	return name == ".rdata" || name == ".rodata"
+}
+
 func (info *BinaryInfo) parsePE(peOff uint32) {
 	d := info.Data
 	coffOff := peOff + 4
+	if int(coffOff+20) > len(d) {
+		info.Format = ""
+		return
+	}
 	numSections := binary.LittleEndian.Uint16(d[coffOff+2 : coffOff+4])
 	optHdrSize := binary.LittleEndian.Uint16(d[coffOff+16 : coffOff+18])
 
 	optOff := coffOff + 20
+	if int(optOff+32) > len(d) {
+		info.Format = ""
+		return
+	}
 	optMagic := binary.LittleEndian.Uint16(d[optOff : optOff+2])
 
 	if optMagic == 0x20b { // PE32+ (64-bit)
@@ -37,32 +64,50 @@ func (info *BinaryInfo) parsePE(peOff uint32) {
 		rawOffset := binary.LittleEndian.Uint32(d[off+20 : off+24])
 		characteristics := binary.LittleEndian.Uint32(d[off+36 : off+40])
 
-		if rawSize > 0 {
-			vaddr := info.ImageBase + uint64(virtualAddress)
-			info.Segments = append(info.Segments, Segment{
+		if rawSize == 0 {
+			continue
+		}
+
+		vaddr := info.ImageBase + uint64(virtualAddress)
+		writable := (characteristics & peSecMemWrite) != 0
+		executable := (characteristics & peSecMemExecute) != 0
+
+		info.Segments = append(info.Segments, Segment{
+			Name:       name,
+			FileOff:    uint64(rawOffset),
+			VAddr:      vaddr,
+			Size:       uint64(rawSize),
+			Writable:   writable,
+			Executable: executable,
+		})
+		info.PESections = append(info.PESections, PESection{
+			FileOff:         uint64(rawOffset),
+			VAddr:           vaddr,
+			Size:            uint64(rawSize),
+			Name:            name,
+			Characteristics: characteristics,
+		})
+		if info.SegmentFlags == nil {
+			info.SegmentFlags = make(map[uint64]uint32)
+		}
+		info.SegmentFlags[uint64(rawOffset)] = characteristics
+
+		if executable || (characteristics&peSecMemDiscard) != 0 {
+			info.ForbiddenRegions = append(info.ForbiddenRegions, FileRange{
+				Name:    name,
 				FileOff: uint64(rawOffset),
-				VAddr:   vaddr,
 				Size:    uint64(rawSize),
 			})
-			info.PESections = append(info.PESections, PESection{
-				FileOff:         uint64(rawOffset),
-				VAddr:           vaddr,
-				Size:            uint64(rawSize),
-				Name:            name,
-				Characteristics: characteristics,
+			continue
+		}
+
+		if isSafePERodataSection(name, characteristics) && rawSize >= 128 {
+			info.RodataRegions = append(info.RodataRegions, RodataRegion{
+				Name:    name,
+				FileOff: uint64(rawOffset),
+				Size:    uint64(rawSize),
+				VAddr:   vaddr,
 			})
-			if info.SegmentFlags == nil {
-				info.SegmentFlags = make(map[uint64]uint32)
-			}
-			info.SegmentFlags[uint64(rawOffset)] = characteristics
-			// IMAGE_SCN_MEM_WRITE = 0x80000000, IMAGE_SCN_MEM_EXECUTE = 0x20000000
-			if (characteristics&0x80000000) == 0 && (characteristics&0x20000000) == 0 && rawSize >= 128 {
-				info.RodataRegions = append(info.RodataRegions, RodataRegion{
-					FileOff: uint64(rawOffset),
-					Size:    uint64(rawSize),
-					VAddr:   vaddr,
-				})
-			}
 		}
 	}
 }
@@ -73,7 +118,7 @@ func (info *BinaryInfo) findRefPE(promptVA uint64, expectedLen uint64) ([]PatchT
 	d := info.Data
 
 	for _, sec := range info.PESections {
-		if sec.Characteristics&0x20000000 != 0 { // IMAGE_SCN_MEM_EXECUTE
+		if sec.Characteristics&peSecMemExecute != 0 {
 			continue
 		}
 		segStart := int(sec.FileOff)

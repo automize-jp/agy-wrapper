@@ -4,9 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -19,52 +17,6 @@ import (
 	"agy-wrapper/src/prompt"
 )
 
-type StringReplacement struct {
-	Name string
-	Old  string
-	New  string
-}
-
-var StringReplacements = []StringReplacement{
-	{
-		Name: "disable-play-logging",
-		Old:  "https://play.googleapis.com/log",
-		New:  "http://0.0.0.0/logging-disabled",
-	},
-}
-
-func ReplaceStringInPlace(buf []byte, oldStr, newStr string, dryRun bool) (int, string, error) {
-	if len(oldStr) != len(newStr) {
-		return 0, "", fmt.Errorf("in-place string replacement requires equal lengths: old=%d, new=%d", len(oldStr), len(newStr))
-	}
-
-	oldBytes := []byte(oldStr)
-	newBytes := []byte(newStr)
-	count := 0
-	searchPos := 0
-	for {
-		idx := bytes.Index(buf[searchPos:], oldBytes)
-		if idx < 0 {
-			break
-		}
-		absIdx := searchPos + idx
-		if !dryRun {
-			copy(buf[absIdx:absIdx+len(newBytes)], newBytes)
-		}
-		count++
-		searchPos = absIdx + len(oldBytes)
-	}
-
-	if count == 0 {
-		if bytes.Contains(buf, newBytes) {
-			return 0, "  Already patched ✓\n", nil
-		}
-		return 0, "  Target string not found (skipped)\n", nil
-	}
-
-	return count, fmt.Sprintf("  Replaced %d occurrence(s) in-place ✓\n", count), nil
-}
-
 func GetBinaryVersion(binPath string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -76,9 +28,42 @@ func GetBinaryVersion(binPath string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
+func sameNonLinkeditMachOLayout(realData, origData []byte) bool {
+	realInfo, errReal := parser.ParseBinary(realData)
+	origInfo, errOrig := parser.ParseBinary(origData)
+	if errReal != nil || errOrig != nil {
+		return false
+	}
+	if realInfo.Format != origInfo.Format || (realInfo.Format != "macho" && realInfo.Format != "macho32") {
+		return false
+	}
+
+	filterCore := func(segs []parser.Segment) []parser.Segment {
+		var out []parser.Segment
+		for _, s := range segs {
+			if s.Name != "__LINKEDIT" {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+
+	a := filterCore(realInfo.Segments)
+	b := filterCore(origInfo.Segments)
+	if len(a) == 0 || len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func ValidateBackup(realPath, origPath string, realData, origData, stored []byte) (bool, string) {
-	// 1. Size check
-	if len(origData) != len(realData) {
+	// 1. Size or Mach-O core segment layout check (ad-hoc codesign shrinks __LINKEDIT)
+	if len(origData) != len(realData) && !sameNonLinkeditMachOLayout(realData, origData) {
 		return false, fmt.Sprintf("size mismatch: backup is %d bytes, target binary is %d bytes (different agy build)", len(origData), len(realData))
 	}
 
@@ -100,94 +85,12 @@ func ValidateBackup(realPath, origPath string, realData, origData, stored []byte
 	return true, ""
 }
 
-func FindNullRegion(info *parser.BinaryInfo, data []byte, minSize int) (int, int, bool) {
-	probeLen := minSize
-	if probeLen > 4096 {
-		probeLen = 4096
-	}
-	probe := make([]byte, probeLen)
-
-	bestStart := -1
-	bestEnd := -1
-	bestSize := 0
-
-	if info != nil && len(info.RodataRegions) > 0 {
-		for _, reg := range info.RodataRegions {
-			regStart := int(reg.FileOff)
-			regEnd := int(reg.FileOff + reg.Size)
-			if regEnd > len(data) {
-				regEnd = len(data)
-			}
-			pos := bytes.Index(data[regStart:regEnd], probe)
-			for pos >= 0 {
-				absPos := regStart + pos
-				start := absPos
-				for start > regStart && data[start-1] == 0 {
-					start--
-				}
-				end := absPos + len(probe)
-				for end < regEnd && data[end] == 0 {
-					end++
-				}
-				sz := end - start
-				if sz >= minSize && sz > bestSize {
-					bestStart = start
-					bestEnd = end
-					bestSize = sz
-				}
-				nextSearch := end
-				if nextSearch >= regEnd {
-					break
-				}
-				nextPos := bytes.Index(data[nextSearch:regEnd], probe)
-				if nextPos < 0 {
-					break
-				}
-				pos = (nextSearch - regStart) + nextPos
-			}
-		}
-		if bestStart != -1 {
-			return bestStart, bestEnd, true
-		}
-	}
-
-	i := 0
-	for i < len(data) {
-		pos := bytes.Index(data[i:], probe)
-		if pos < 0 {
-			break
-		}
-		absPos := i + pos
-		start := absPos
-		for start > 0 && data[start-1] == 0 {
-			start--
-		}
-		end := absPos + len(probe)
-		for end < len(data) && data[end] == 0 {
-			end++
-		}
-		sz := end - start
-		if sz >= minSize && sz > bestSize {
-			bestStart = start
-			bestEnd = end
-			bestSize = sz
-		}
-		i = end
-	}
-
-	if bestStart != -1 {
-		return bestStart, bestEnd, true
-	}
-	return 0, 0, false
-}
-
 func FindPrompt(data []byte, stored []byte) (int, int, bool) {
 	idx := bytes.Index(data, stored)
 	if idx >= 0 {
 		return idx, idx + len(stored), true
 	}
 
-	// Strategy: XML tags
 	openTag := []byte("<GRILL_ME>")
 	closeTag := []byte("</GRILL_ME>")
 	s := bytes.Index(data, openTag)
@@ -198,7 +101,6 @@ func FindPrompt(data []byte, stored []byte) (int, int, bool) {
 		}
 	}
 
-	// Progressive line matching
 	lines := bytes.Split(stored, []byte("\n"))
 	var filteredLines [][]byte
 	for _, l := range lines {
@@ -249,96 +151,114 @@ func FindPrompt(data []byte, stored []byte) (int, int, bool) {
 	return -1, -1, false
 }
 
-func ApplyContent(buf []byte, info *parser.BinaryInfo, start int, end int, newContent []byte, dryRun bool) (string, error) {
-	oldLen := end - start
-	newLen := len(newContent)
-	delta := newLen - oldLen
+// preparePatchSource checks whether realData is clean upstream or already patched;
+// when already patched, it always validates and restores from originalPath BEFORE any patch runs.
+func preparePatchSource(
+	realPath, originalPath string,
+	realData []byte,
+	info *parser.BinaryInfo,
+	tools []string,
+	dryRun bool,
+	p func(string, ...any),
+) ([]byte, *parser.BinaryInfo, error) {
+	platform := info.Platform()
+	needsRestore := false
+	var firstStored []byte
 
-	var logMsg strings.Builder
-	logMsg.WriteString(fmt.Sprintf("  Old: %d bytes, New: %d bytes (%+d)\n", oldLen, newLen, delta))
+	for _, toolName := range tools {
+		stored, err := prompt.LoadPromptFile(platform, toolName, "")
+		if err != nil {
+			return nil, nil, err
+		}
+		if firstStored == nil {
+			firstStored = stored
+		}
+		start, _, exact := FindPrompt(realData, stored)
+		if start == -1 {
+			return nil, nil, fmt.Errorf("[%s] Prompt not found in binary (possibly modified or corrupted)", toolName)
+		}
+		if !exact {
+			needsRestore = true
+		}
+	}
 
-	if delta <= 0 {
+	for _, rep := range StringReplacements {
+		if bytes.Contains(realData, []byte(rep.New)) {
+			needsRestore = true
+		}
+	}
+
+	if !needsRestore {
+		p("Target binary is unpatched (clean upstream binary).")
 		if !dryRun {
-			copy(buf[start:], newContent)
-			for i := start + newLen; i < end; i++ {
-				buf[i] = ' '
+			p("Force creating backup → %s", originalPath)
+			if err := os.WriteFile(originalPath, realData, 0755); err != nil {
+				return nil, nil, fmt.Errorf("failed to create backup %s: %w", originalPath, err)
 			}
 		}
-		logMsg.WriteString("  In-place ✓\n")
-		return logMsg.String(), nil
+		buf := make([]byte, len(realData))
+		copy(buf, realData)
+		return buf, info, nil
 	}
 
-	logMsg.WriteString(fmt.Sprintf("  Content grew by %d bytes, searching for string reference...\n", delta))
-	promptVA, ok := info.FileToVA(uint64(start))
+	p("Existing patch detected in target binary. Checking backup %s...", originalPath)
+	if _, errStat := os.Stat(originalPath); os.IsNotExist(errStat) {
+		return nil, nil, fmt.Errorf("target binary '%s' is already patched, but backup '%s' does not exist.\nCannot safely restore and re-patch.\nTo recover:\n  1. Run update directly on target binary: %s update\n  2. Or download a fresh upstream binary to replace %s", realPath, originalPath, realPath, realPath)
+	}
+
+	origData, errOrig := os.ReadFile(originalPath)
+	if errOrig != nil {
+		return nil, nil, fmt.Errorf("failed to read backup %s: %w", originalPath, errOrig)
+	}
+
+	ok, reason := ValidateBackup(realPath, originalPath, realData, origData, firstStored)
 	if !ok {
-		return logMsg.String(), fmt.Errorf("cannot compute VA for offset 0x%x", start)
+		return nil, nil, fmt.Errorf("backup '%s' is invalid (%s).\nCannot safely restore and re-patch.\nTo recover:\n  1. Run update directly on target binary: %s update\n  2. Or download a fresh upstream binary to replace %s", originalPath, reason, realPath, realPath)
 	}
 
-	targets, oldRefLen, err := info.FindStringRef(promptVA, uint64(oldLen))
+	origInfo, err := parser.ParseBinary(origData)
 	if err != nil {
-		return logMsg.String(), fmt.Errorf("string ref not found (VA=0x%x): %w", promptVA, err)
+		return nil, nil, fmt.Errorf("failed to parse backup binary: %w", err)
 	}
-
-	logMsg.WriteString(fmt.Sprintf("  String ref found: len=%d\n", oldRefLen))
-	for _, t := range targets {
-		logMsg.WriteString(fmt.Sprintf("    %s at file offset 0x%x\n", t.Kind, t.Offset))
-	}
-
-	nullStart, nullEnd, found := FindNullRegion(info, buf, newLen+64)
-	if !found {
-		return logMsg.String(), errors.New("no null region large enough")
-	}
-
-	var targetSeg *parser.Segment
-	for _, seg := range info.Segments {
-		if uint64(nullStart) >= seg.FileOff && uint64(nullStart+newLen) <= seg.FileOff+seg.Size {
-			targetSeg = &seg
-			break
+	for _, toolName := range tools {
+		stored, err := prompt.LoadPromptFile(origInfo.Platform(), toolName, "")
+		if err != nil {
+			return nil, nil, err
 		}
-	}
-	if targetSeg == nil {
-		return logMsg.String(), fmt.Errorf("null region offset 0x%x is outside segment file bounds", nullStart)
-	}
-
-	if info.SegmentFlags != nil {
-		flags := info.SegmentFlags[targetSeg.FileOff]
-		isWritable := false
-		if info.Format == "elf" || info.Format == "macho" || info.Format == "macho32" {
-			isWritable = (flags & 2) != 0 // PF_W or VM_PROT_WRITE
-		} else if info.Format == "pe" {
-			isWritable = (flags & 0x80000000) != 0 // IMAGE_SCN_MEM_WRITE
-		}
-		if isWritable {
-			return logMsg.String(), fmt.Errorf("unsafe relocation: target offset 0x%x is inside a writable segment", nullStart)
+		if _, _, origExact := FindPrompt(origData, stored); !origExact {
+			return nil, nil, fmt.Errorf("[%s] Backup binary %s does not contain pristine prompt", toolName, originalPath)
 		}
 	}
 
-	newVA, ok := info.FileToVA(uint64(nullStart))
-	if !ok {
-		return logMsg.String(), errors.New("null region not in any loadable segment")
-	}
-
-	logMsg.WriteString(fmt.Sprintf("  Relocating to offset 0x%x (VA 0x%x), %d bytes available\n", nullStart, newVA, nullEnd-nullStart))
-
-	if !dryRun {
-		copy(buf[nullStart:], newContent)
-		for _, t := range targets {
-			if strings.Contains(t.Kind, "addend") || strings.Contains(t.Kind, "ptr") {
-				binary.LittleEndian.PutUint64(buf[t.Offset:t.Offset+8], newVA)
-			} else if strings.Contains(t.Kind, "len") {
-				binary.LittleEndian.PutUint64(buf[t.Offset:t.Offset+8], uint64(newLen))
-			}
-		}
-		for i := start; i < end; i++ {
-			buf[i] = 0
-		}
-	}
-
-	logMsg.WriteString(fmt.Sprintf("  Relocated %d bytes ✓\n", newLen))
-	return logMsg.String(), nil
+	p("Valid backup verified (%s). Restoring clean binary before patching...", originalPath)
+	buf := make([]byte, len(origData))
+	copy(buf, origData)
+	return buf, origInfo, nil
 }
 
-// PatchBinary unifies checking, dry-run simulation, and applying the prompt patches to the binary
+func swapPatchedBinary(tmpPath, realPath string) error {
+	// 2-phase swap: Windows allows renaming a running executable to .old
+	oldPath := fmt.Sprintf("%s.%d.old", realPath, os.Getpid())
+	_ = os.Remove(oldPath)
+
+	if err := os.Rename(realPath, oldPath); err != nil {
+		if errDirect := os.Rename(tmpPath, realPath); errDirect != nil {
+			_ = os.Remove(tmpPath)
+			return fmt.Errorf("failed to replace %s: %w", realPath, errDirect)
+		}
+		return nil
+	}
+
+	if err := os.Rename(tmpPath, realPath); err != nil {
+		_ = os.Rename(oldPath, realPath)
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("failed to move patched binary into %s: %w", realPath, err)
+	}
+	_ = os.Remove(oldPath)
+	return nil
+}
+
+// PatchBinary unifies checking, dry-run simulation, and applying the prompt patches to the binary.
 func PatchBinary(binaryPath string, dryRun bool) (string, error) {
 	var out strings.Builder
 	p := func(format string, a ...any) {
@@ -354,31 +274,34 @@ func PatchBinary(binaryPath string, dryRun bool) (string, error) {
 	p("════════════════════════════════════════════════════════════")
 	p("Binary: %s", realPath)
 
-	data, err := os.ReadFile(realPath)
+	realData, err := os.ReadFile(realPath)
 	if err != nil {
 		return out.String(), fmt.Errorf("failed to read binary from %s: %w", realPath, err)
 	}
 
-	buf := make([]byte, len(data))
-	copy(buf, data)
+	p("Size: %.1f MB", float64(len(realData))/1e6)
 
-	p("Size: %.1f MB", float64(len(buf))/1e6)
-
-	if env.IsWrapperBytes(buf) {
+	if env.IsWrapperBytes(realData) {
 		return out.String(), fmt.Errorf("refusing to patch agy-wrapper binary")
 	}
 
-	info, err := parser.ParseBinary(buf)
+	info, err := parser.ParseBinary(realData)
 	if err != nil {
 		return out.String(), fmt.Errorf("failed to parse binary: %w", err)
 	}
 
 	platform := info.Platform()
-	p("Format: %s, %d segments", strings.ToUpper(info.Format), len(info.Segments))
+	p("Format: %s, %d segments, %d rodata region(s)", strings.ToUpper(info.Format), len(info.Segments), len(info.RodataRegions))
 	p("Platform: %s", platform)
 
 	tools := []string{"grill-me"}
 	p("Auto-discovered tools to patch: %s", strings.Join(tools, ", "))
+
+	buf, info, err := preparePatchSource(realPath, originalPath, realData, info, tools, dryRun, p)
+	if err != nil {
+		return out.String(), err
+	}
+	platform = info.Platform()
 
 	for _, toolName := range tools {
 		p("\n[%s] Processing tool...", toolName)
@@ -394,68 +317,14 @@ func PatchBinary(binaryPath string, dryRun bool) (string, error) {
 		}
 
 		start, end, exact := FindPrompt(buf, stored)
-		if start == -1 {
-			return out.String(), fmt.Errorf("[%s] Prompt not found in binary (possibly modified or corrupted)", toolName)
+		if start == -1 || !exact {
+			return out.String(), fmt.Errorf("[%s] Internal error: pristine prompt missing from clean patch source", toolName)
 		}
 
 		extracted := buf[start:end]
 		h := sha256.Sum256(extracted)
-		extractedSum := hex.EncodeToString(h[:])
-
 		p("[%s] Found %d bytes at offset 0x%x", toolName, len(extracted), start)
-		p("[%s] SHA256: %s", toolName, extractedSum)
-
-		if exact {
-			// 1. Binary is unpatched (clean upstream binary)
-			p("[%s] Target binary is unpatched (clean upstream binary).", toolName)
-			if !dryRun {
-				// Force create / overwrite backup from pristine data
-				p("[%s] Force creating backup → %s", toolName, originalPath)
-				if err := os.WriteFile(originalPath, data, 0755); err != nil {
-					return out.String(), fmt.Errorf("failed to create backup %s: %w", originalPath, err)
-				}
-			}
-		} else {
-			// 2. Binary is patched (exact == false)
-			fixedTrimmed := bytes.TrimRight(fixed, "\r\n")
-			extractedTrimmed := bytes.TrimRight(extracted, "\r\n")
-			if bytes.Equal(extractedTrimmed, fixedTrimmed) {
-				p("[%s] Binary is already patched with target fixed prompt ✓", toolName)
-				continue
-			}
-
-			// Binary has an OLD patch
-			p("[%s] Old patch detected in target binary (prompt differs from current fixed target).", toolName)
-
-			// Check if .original backup exists
-			if _, errStat := os.Stat(originalPath); os.IsNotExist(errStat) {
-				return out.String(), fmt.Errorf("[%s] Target binary '%s' contains an old patch, but backup '%s' does not exist.\nCannot safely restore and re-patch.\nTo recover:\n  1. Run update directly on target binary: %s update\n  2. Or download a fresh upstream binary to replace %s", toolName, realPath, originalPath, realPath, realPath)
-			}
-
-			// Read and validate backup
-			origData, errOrig := os.ReadFile(originalPath)
-			if errOrig != nil {
-				return out.String(), fmt.Errorf("[%s] Failed to read backup %s: %w", toolName, originalPath, errOrig)
-			}
-
-			ok, reason := ValidateBackup(realPath, originalPath, data, origData, stored)
-			if !ok {
-				return out.String(), fmt.Errorf("[%s] Backup '%s' is invalid (%s).\nCannot safely restore and re-patch.\nTo recover:\n  1. Run update directly on target binary: %s update\n  2. Or download a fresh upstream binary to replace %s", toolName, originalPath, reason, realPath, realPath)
-			}
-
-			p("[%s] Valid backup verified (%s). Restoring and re-basing patch...", toolName, originalPath)
-			buf = make([]byte, len(origData))
-			copy(buf, origData)
-			data = origData
-			info, _ = parser.ParseBinary(buf)
-			origStart, origEnd, origExact := FindPrompt(buf, stored)
-			if !origExact {
-				return out.String(), fmt.Errorf("[%s] Internal error: backup prompt search failed after validation", toolName)
-			}
-			start = origStart
-			end = origEnd
-		}
-
+		p("[%s] SHA256: %s", toolName, hex.EncodeToString(h[:]))
 		p("[%s] Checksum OK ✓", toolName)
 
 		logMsg, err := ApplyContent(buf, info, start, end, fixed, dryRun)
@@ -467,7 +336,7 @@ func PatchBinary(binaryPath string, dryRun bool) (string, error) {
 
 	for _, rep := range StringReplacements {
 		p("\n[%s] Processing string replacement...", rep.Name)
-		_, logMsg, err := ReplaceStringInPlace(buf, rep.Old, rep.New, dryRun)
+		_, logMsg, err := replaceStringInPlace(buf, info, rep.Old, rep.New, dryRun)
 		out.WriteString(logMsg)
 		if err != nil {
 			return out.String(), fmt.Errorf("[%s] Failed to apply string replacement: %w", rep.Name, err)
@@ -479,40 +348,26 @@ func PatchBinary(binaryPath string, dryRun bool) (string, error) {
 		return out.String(), nil
 	}
 
-	if bytes.Equal(buf, data) {
+	if bytes.Equal(buf, realData) {
 		p("\nBinary is already up to date. No changes written.")
 		return out.String(), nil
 	}
 
-	// Backup original binary if not exists yet
-	if _, err := os.Stat(originalPath); os.IsNotExist(err) {
-		p("Backup → %s", originalPath)
-		_ = os.WriteFile(originalPath, data, 0755)
-	}
-
-	// Write patched binary
 	p("\nWriting %s...", realPath)
 	tmpPath := realPath + ".patching"
 	if err := os.WriteFile(tmpPath, buf, 0755); err != nil {
 		return out.String(), fmt.Errorf("failed to write patched binary to %s: %w", tmpPath, err)
 	}
 
-	// 2-phase swap: Windows allows renaming a running executable to .old
-	oldPath := fmt.Sprintf("%s.%d.old", realPath, os.Getpid())
-	_ = os.Remove(oldPath)
+	signLog, err := signMachOFile(info.Format, tmpPath)
+	out.WriteString(signLog)
+	if err != nil {
+		_ = os.Remove(tmpPath)
+		return out.String(), err
+	}
 
-	if err := os.Rename(realPath, oldPath); err != nil {
-		if errDirect := os.Rename(tmpPath, realPath); errDirect != nil {
-			_ = os.Remove(tmpPath)
-			return out.String(), fmt.Errorf("failed to replace %s: %w", realPath, errDirect)
-		}
-	} else {
-		if err := os.Rename(tmpPath, realPath); err != nil {
-			_ = os.Rename(oldPath, realPath) // rollback
-			_ = os.Remove(tmpPath)
-			return out.String(), fmt.Errorf("failed to move patched binary into %s: %w", realPath, err)
-		}
-		_ = os.Remove(oldPath)
+	if err := swapPatchedBinary(tmpPath, realPath); err != nil {
+		return out.String(), err
 	}
 	p("Done ✓")
 
