@@ -1,8 +1,12 @@
 package meta
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"runtime"
 	"testing"
+
+	"agy-wrapper/src/prompt"
 )
 
 func TestRuntimePlatform(t *testing.T) {
@@ -80,5 +84,39 @@ func TestGetTargetStringPatchesSHA256(t *testing.T) {
 	hash, ok := patches["disable-play-logging"]
 	if !ok || len(hash) != 64 {
 		t.Fatalf("expected 64-char hex sha256 for disable-play-logging, got: %s", hash)
+	}
+}
+
+func TestPromptsMatchForVersions(t *testing.T) {
+	platform := RuntimePlatform()
+	v1Fixed, err := prompt.LoadFixedPromptForVersion(platform, "grill-me", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2Fixed, err := prompt.LoadFixedPromptForVersion(platform, "grill-me", "v2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hashBytes := func(b []byte) string {
+		s := sha256.Sum256(b)
+		return hex.EncodeToString(s[:])
+	}
+	v1Hash := hashBytes(v1Fixed)
+	v2Hash := hashBytes(v2Fixed)
+
+	if !PromptsMatchForVersions(map[string]string{"grill-me": v2Hash}, map[string]string{"grill-me": "v2"}, []string{"grill-me"}) {
+		t.Fatalf("expected v2 hash to match v2 version")
+	}
+	if PromptsMatchForVersions(map[string]string{"grill-me": v1Hash}, map[string]string{"grill-me": "v2"}, []string{"grill-me"}) {
+		t.Fatalf("expected v1 hash not to match v2 version")
+	}
+	if !PromptsMatchForVersions(map[string]string{"grill-me": v1Hash}, map[string]string{"grill-me": ""}, []string{"grill-me"}) {
+		t.Fatalf("expected v1 hash to match unversioned")
+	}
+	if !PromptsMatchForVersions(map[string]string{"grill-me": v1Hash}, nil, []string{"grill-me"}) {
+		t.Fatalf("expected nil versions map to fall back to unversioned")
+	}
+	if PromptsMatchForVersions(map[string]string{"grill-me": v2Hash}, map[string]string{"grill-me": ""}, []string{"grill-me"}) {
+		t.Fatalf("expected v2 hash not to match unversioned")
 	}
 }
